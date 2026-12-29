@@ -153,7 +153,9 @@ def periode_ifn23(dir_ifn: Path) -> tuple[pd.DataFrame, dict]:
     ifn3 = llegir_mdb(mdb, "PCMayores")
     ifn3 = ifn3[(ifn3["Cla"] == "A") & (ifn3["Subclase"] == "1")].copy()
     ifn3["parcela"] = ifn3["Estadillo"].astype(int)
-    # OrdenIf3 = 000: arbre de l'IFN2 desaparegut (tallat); 888: mort; 999: no localitzat.
+    # OrdenIf3 = 000: arbre de l'IFN2 tallat (soca trobada); 888: mort i encara a la parcel·la; 999: arbre mal
+    # inclòs o omès per l'equip anterior i altres casos especials (s'exclou; la clau «arbres_no_trobats» és un
+    # nom històric).
     parceles_tallades = set(ifn3.loc[ifn3["OrdenIf3"] == "000", "parcela"])
     remesurats = ifn3[ifn3["OrdenIf2"].str.fullmatch(r"\d{3}") & ~ifn3["OrdenIf2"].isin(["000", "999"])].copy()
     remesurats = remesurats[remesurats["OrdenIf3"] != "999"]
@@ -201,8 +203,9 @@ def arbres_ifn3(dir_ifn: Path) -> pd.DataFrame:
 
 def periode_ifn34(dir_ifn: Path) -> tuple[pd.DataFrame, dict]:
     """Codis de l'IFN4 (PCMayores): OrdenIf3 = ordre del peu a l'IFN3 (000 = peu nou; 888/999 = peu ja mort o
-    no trobat a l'IFN3); OrdenIf4 = ordre a l'IFN4 (888 = mort; 000 = peu desaparegut, sense mesures, que es
-    tracta com a tallat; 999 = no localitzat)."""
+    no trobat a l'IFN3); OrdenIf4 = ordre a l'IFN4 (888 = mort i encara a la parcel·la; 000 = tallat, soca
+    trobada; 999 = arbre mal inclòs o omès per l'equip anterior i altres casos especials; 444 = desaparegut sense
+    indicis de tallada, que no es dona en cap pi de les parcel·les retingudes)."""
     ifn3 = competencia(arbres_ifn3(dir_ifn))
     mdb = base_ifn3(dir_ifn)
     p3 = llegir_mdb(mdb, "PCParcelas")
