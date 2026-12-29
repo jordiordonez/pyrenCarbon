@@ -22,6 +22,7 @@ from carboni.equacions import CO2_PER_C, FRACCIO_CARBONI, alcada, biomassa_aeria
 from carboni.intervencio import aclarir, area_basimetrica
 from carboni.inventari import (
     carregar_inf1and,
+    factor_alcada_local,
     pinars,
     resum_parceles,
     rodal_analog,
@@ -100,6 +101,21 @@ def test_aclarida_per_baix_treu_els_prims(rodal_pu):
     assert area_basimetrica(restant.arbres) == pytest.approx(abans * 0.7, rel=1e-6)
     assert extrets["dbh"].max() <= restant.arbres.loc[restant.arbres["sp"] == "Pu", "dbh"].min() + 1e-9 or len(
         extrets) == 0
+
+
+def test_aclarida_mante_el_factor_d_alcada(rodal_pu):
+    """El factor d'alçada local és el del rodal abans d'aclarir, sigui quin sigui el tipus d'aclarida."""
+    abans = factor_alcada_local(rodal_pu)
+    for tipus in ("baix", "dalt", "sistematica"):
+        restant, _ = aclarir(rodal_pu, tipus, 0.3)
+        assert factor_alcada_local(restant) == pytest.approx(abans)
+
+
+def test_aclarida_per_dalt_treu_els_gruixuts(rodal_pu):
+    abans = area_basimetrica(rodal_pu.arbres)
+    restant, extrets = aclarir(rodal_pu, "dalt", 0.3)
+    assert area_basimetrica(restant.arbres) == pytest.approx(abans * 0.7, rel=1e-6)
+    assert extrets["dbh"].min() >= restant.arbres.loc[restant.arbres["sp"] == "Pu", "dbh"].max() - 1e-9
 
 
 def test_aclarida_sistematica_mante_el_dq(rodal_pu):

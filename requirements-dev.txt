@@ -7,3 +7,6 @@ pytest>=8.0
 shapely>=2.0
 pyshp>=2.3
 pyproj>=3.6
+# Només per a article/analisi.py
+matplotlib>=3.9
+scipy>=1.13

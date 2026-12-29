@@ -27,6 +27,9 @@ class Rodal:
     habitat: str
     altitud: float
     descripcio: str
+    # Factor d'alçada local fixat (p. ex. el del rodal abans d'una aclarida). None: es calcula amb les alçades
+    # mesurades dels arbres del rodal (factor_alcada_local).
+    factor_alcada: float | None = None
 
 
 def carregar_inf1and(directori: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -128,6 +131,8 @@ def rodal_de_csv(taula: pd.DataFrame, habitat: str, altitud: float, superficie_m
 
 def factor_alcada_local(rodal: Rodal) -> float:
     """Ajust de la corba alçada–diàmetre a les alçades mesurades del rodal, si n'hi ha."""
+    if rodal.factor_alcada is not None:
+        return float(rodal.factor_alcada)
     a = rodal.arbres
     mesurats = a[a["sp"].isin(ESPECIES) & a["ht_obs"].notna() & (a["ht_obs"] > 1.3)]
     if len(mesurats) < 3:

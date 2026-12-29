@@ -76,6 +76,11 @@ from carboni.equacions import alcada  # noqa: E402
 from carboni.inventari import carregar_inf1and, resum_parceles  # noqa: E402
 
 PLECS = 5
+# Model de creixement «només mida» (sense competència): referència per separar, a la comparació amb l'equació de
+# l'informe, la part del biaix que ve d'ometre la competència de la part que ve del nivell de l'equació.
+FORMULA_CREIXEMENT_MIDA = "y ~ lnd + dbh + alt"
+BOOTSTRAP = 2000
+LLAVOR_BOOTSTRAP = 20261229
 QUANTIL_SDI_MAX = 0.99
 CODIS = {"Pinus sylvestris": "Ps", "Pinus uncinata": "Pu"}
 PERIODES = ["IFN2-IFN3", "IFN3-IFN4"]
@@ -104,17 +109,17 @@ CLASSES_DBH = [7.5, 15, 25, 35, 45, 200]
 CAUSES_MIDA = ("neu_vent", "biotic", "altres")
 
 
-def model_creixement(dades: pd.DataFrame, niat: bool = True):
+def model_creixement(dades: pd.DataFrame, niat: bool = True, formula: str = FORMULA_CREIXEMENT):
     """Model mixt de creixement amb terme de període. niat: constant aleatòria de parcel·la (u_p) i de
     parcel·la×període (v_pt); si no, només u_p (model anterior, per a la prova de raó de versemblances)."""
     aleatoris = {"re_formula": "1", "vc_formula": VC_PERIODE} if niat else {}
-    return smf.mixedlm(FORMULA_CREIXEMENT_PERIODE, dades, groups=dades["parcela"], **aleatoris)
+    return smf.mixedlm(f"{formula} + {TERME_PERIODE}", dades, groups=dades["parcela"], **aleatoris)
 
 
-def ajustar_creixement(dades: pd.DataFrame):
+def ajustar_creixement(dades: pd.DataFrame, formula: str = FORMULA_CREIXEMENT):
     """Model mixt niat (REML) amb terme de període. Retorna el model, els efectes fixos i la correcció de biaix de
     la retransformació logarítmica (estimador de raó de Snowdon, amb les prediccions dels efectes fixos)."""
-    model = model_creixement(dades).fit(reml=True)
+    model = model_creixement(dades, formula=formula).fit(reml=True)
     fixos = {k: float(v) for k, v in model.fe_params.items()}
     pred_log = model.model.exog @ model.fe_params.to_numpy()
     correccio = float((dades["dd10"] + 1).mean() / np.exp(pred_log).mean())
@@ -145,11 +150,15 @@ def prova_efecte_niat(dades: pd.DataFrame) -> dict:
             "convergit": {"niat": bool(niat.converged), "parcela": bool(simple.converged)}}
 
 
-def ajustar_mortalitat(dades: pd.DataFrame):
-    """GLM binomial cloglog de la mortalitat de fons. Els morts per pertorbacions es treuen (censurats)."""
+def ajustar_mortalitat(dades: pd.DataFrame, agrupat: bool = False):
+    """GLM binomial cloglog de la mortalitat de fons. Els morts per pertorbacions es treuen (censurats).
+    agrupat: errors estàndard robustos per parcel·la (els arbres d'una parcel·la no són independents); els
+    coeficients són els mateixos."""
     dades = fons(dades)
     familia = sm.families.Binomial(link=sm.families.links.CLogLog())
-    return smf.glm(FORMULA_MORTALITAT_PERIODE, dades, family=familia, offset=np.log(dades["anys"])).fit()
+    opcions = ({"cov_type": "cluster", "cov_kwds": {"groups": pd.factorize(dades["parcela"])[0]}}
+               if agrupat else {})
+    return smf.glm(FORMULA_MORTALITAT_PERIODE, dades, family=familia, offset=np.log(dades["anys"])).fit(**opcions)
 
 
 def plegar_periode(coeficients: dict) -> dict:
@@ -370,7 +379,49 @@ def metriques(observat: np.ndarray, predit: np.ndarray) -> dict:
     }
 
 
-def validar_especie(dades: pd.DataFrame, formula_mida: str | None = None) -> pd.DataFrame:
+def _bal_propi(dbh: np.ndarray, g: np.ndarray, unitat: np.ndarray) -> np.ndarray:
+    """Àrea basal dels arbres més gruixuts de la mateixa unitat (parcel·la×període), amb les àrees g."""
+    t = pd.DataFrame({"u": unitat, "dbh": dbh, "g": g})
+    ordre = t.sort_values(["u", "dbh"], ascending=[True, False], kind="stable")
+    acumulat = ordre.groupby("u", sort=False)["g"].cumsum() - ordre["g"]
+    return acumulat.reindex(t.index).to_numpy()
+
+
+def pas_anual(model: ModelEspecie, prova: pd.DataFrame, taxa: float, coef_mida: dict | None) -> pd.DataFrame:
+    """Aplica el model any a any, com fa el simulador (carboni.creixement.simular), als pins d'una espècie de les
+    parcel·les de prova durant l'interval de cada parcel·la: cada any es recalculen BAL i G amb els diàmetres i
+    la supervivència esperada de l'any anterior. La competència dels arbres que no són al fitxer (altres
+    espècies) es manté constant. Sense autoaclarida, com a la validació d'un pas. Retorna, per arbre, el diàmetre
+    final (dbh_anual) i la fracció que sobreviu a la mortalitat de fons (s_fons_anual) i a les pertorbacions
+    (s_pert_anual)."""
+    unitat = pd.factorize(prova["periode"].astype(str) + "_" + prova["parcela"].astype(str))[0]
+    dbh = prova["dbh"].to_numpy(dtype=float).copy()
+    f = prova["f"].to_numpy(dtype=float)
+    anys = prova["anys"].to_numpy()
+    g0 = np.pi * (dbh / 200.0) ** 2 * f
+    ab_extern = prova["ab"].to_numpy() - np.bincount(unitat, weights=g0)[unitat]
+    bal_extern = prova["bal"].to_numpy() - _bal_propi(dbh, g0, unitat)
+    s_fons, s_pert = np.ones(len(prova)), np.ones(len(prova))
+    estat = prova[["altitud", TERME_PERIODE]].copy()
+    for any_ in range(int(anys.max())):
+        actiu = anys > any_
+        g = np.pi * (dbh / 200.0) ** 2 * f * s_fons * s_pert
+        estat["dbh"] = dbh
+        estat["ab"] = ab_extern + np.bincount(unitat, weights=g)[unitat]
+        estat["bal"] = bal_extern + _bal_propi(dbh, g, unitat)
+        increment = model.increment_diametral(estat)
+        p_mort = model.mortalitat_anual(estat)
+        p_pert = (np.full(len(prova), taxa) if coef_mida is None
+                  else 1.0 - np.exp(-np.exp(_predictor_lineal(
+                      coef_mida, variables_arbre(estat).assign(d2=lambda t: t["dbh"] ** 2 / 100.0)))))
+        s_fons = np.where(actiu, s_fons * (1.0 - p_mort), s_fons)
+        s_pert = np.where(actiu, s_pert * (1.0 - p_pert), s_pert)
+        dbh = np.where(actiu, dbh + increment, dbh)
+    return pd.DataFrame({"dbh_anual": dbh, "s_fons_anual": s_fons, "s_pert_anual": s_pert}, index=prova.index)
+
+
+def validar_especie(dades: pd.DataFrame, formula_mida: str | None = None, plecs=None,
+                    anual: bool = True) -> pd.DataFrame:
     """Validació creuada per parcel·les: cada parcel·la (amb els seus dos períodes, si en té) es prediu amb
     models que no l'han vist (model niat; la parcel·la de prova té u = v = 0). Les prediccions fan servir el
     coeficient del període de cada arbre. La mortalitat
@@ -380,8 +431,11 @@ def validar_especie(dades: pd.DataFrame, formula_mida: str | None = None) -> pd.
     pred_mort = pd.Series(np.nan, index=dades.index)
     pred_pert = pd.Series(np.nan, index=dades.index)
     pred_unif = pd.Series(np.nan, index=dades.index)
-    plecs = GroupKFold(n_splits=PLECS)
-    for entrenament, prova in plecs.split(dades, groups=dades["parcela"]):
+    pred_mida = pd.Series(np.nan, index=dades.index)
+    anuals = []
+    if plecs is None:
+        plecs = GroupKFold(n_splits=PLECS).split(dades, groups=dades["parcela"])
+    for entrenament, prova in plecs:
         entren = dades.iloc[entrenament]
         prova_df = dades.iloc[prova]
         _, fixos, correccio = ajustar_creixement(vius(entren))
@@ -389,17 +443,58 @@ def validar_especie(dades: pd.DataFrame, formula_mida: str | None = None) -> pd.
         model = ModelEspecie(especie="", creixement=fixos, correccio_biaix=correccio, mortalitat=mortalitat,
                              sdi_max=np.inf)
         pred_creix.loc[prova_df.index] = model.increment_diametral(prova_df)
+        _, fixos_mida, correccio_mida = ajustar_creixement(vius(entren), FORMULA_CREIXEMENT_MIDA)
+        pred_mida.loc[prova_df.index] = ModelEspecie(
+            especie="", creixement=fixos_mida, correccio_biaix=correccio_mida, mortalitat=mortalitat,
+            sdi_max=np.inf).increment_diametral(prova_df)
         p_anual = model.mortalitat_anual(prova_df)
         pred_mort.loc[prova_df.index] = 1.0 - (1.0 - p_anual) ** prova_df["anys"]
         taxa = estimar_pertorbacions(entren)["taxa_perdua_ab_total"]
         pred_unif.loc[prova_df.index] = 1.0 - (1.0 - taxa) ** prova_df["anys"]
+        coef_mida = None
         if formula_mida is None:
             pred_pert.loc[prova_df.index] = pred_unif.loc[prova_df.index]
         else:
-            risc = np.exp(_predictor_lineal(risc_mida(entren, formula_mida), prova_df))
+            coef_mida = risc_mida(entren, formula_mida)
+            risc = np.exp(_predictor_lineal(coef_mida, prova_df))
             pred_pert.loc[prova_df.index] = 1.0 - np.exp(-risc * prova_df["anys"])
-    return dades.assign(id_predit=pred_creix, p_mort_periode=pred_mort, p_pert_periode=pred_pert,
-                        p_pert_uniforme=pred_unif)
+        if anual:
+            anuals.append(pas_anual(model, prova_df, taxa, coef_mida))
+    validat = dades.assign(id_predit=pred_creix, id_predit_mida=pred_mida, p_mort_periode=pred_mort,
+                           p_pert_periode=pred_pert, p_pert_uniforme=pred_unif)
+    return validat.join(pd.concat(anuals)) if anual else validat
+
+
+def plecs_per_comarca(dades: pd.DataFrame):
+    """Plecs que deixen fora una comarca sencera cada vegada (transferència entre zones veïnes)."""
+    posicions = np.arange(len(dades))
+    for comarca in sorted(dades["comarca"].unique()):
+        fora = (dades["comarca"] == comarca).to_numpy()
+        yield posicions[~fora], posicions[fora]
+
+
+def biaix_per_comarca(validat: pd.DataFrame, parceles: pd.DataFrame) -> dict:
+    """Biaix relatiu (predit/observat − 1) de l'increment diametral dels arbres i de l'increment d'AB de les
+    pinedes, comarca a comarca, amb un interval del 95 % per bootstrap de parcel·les."""
+    rng = np.random.default_rng(LLAVOR_BOOTSTRAP)
+    v = vius(validat)
+    resultat = {}
+    for comarca, x in v.groupby("comarca"):
+        per_parcela = x.groupby("parcela").agg(o=("id_dbh", "sum"), p=("id_predit", "sum"))
+        o, p = per_parcela["o"].to_numpy(), per_parcela["p"].to_numpy()
+        mostres = rng.integers(0, len(o), (BOOTSTRAP, len(o)))
+        raons = p[mostres].sum(axis=1) / o[mostres].sum(axis=1) - 1.0
+        pc = parceles[parceles["parcela"].isin(x["parcela"])]
+        inc_o = (pc["ab_2001_observada"] - pc["ab_1990"]).sum()
+        inc_p = (pc["ab_2001_predita"] - pc["ab_1990"]).sum()
+        resultat[comarca] = {
+            "arbres": int(len(x)), "parceles": int(len(o)),
+            "biaix_creixement": float(p.sum() / o.sum() - 1.0),
+            "ic95": [float(np.quantile(raons, 0.025)), float(np.quantile(raons, 0.975))],
+            "pinedes": int(pc["parcela"].nunique()),
+            "biaix_increment_ab": float(inc_p / inc_o - 1.0) if len(pc) and inc_o != 0 else None,
+        }
+    return resultat
 
 
 def metriques_parceles(parceles: pd.DataFrame, predita: str) -> dict:
@@ -433,6 +528,10 @@ def metriques_validacio(validat: pd.DataFrame, parceles: pd.DataFrame) -> dict:
         },
         **metriques_parceles(parceles, "ab_2001_predita"),
         "risc_uniforme": metriques_parceles(parceles, "ab_2001_predita_uniforme"),
+        # El mateix model aplicat any a any (BAL i G recalculats cada any), que és com projecta el simulador.
+        "pas_anual": metriques_parceles(parceles, "ab_2001_predita_anual"),
+        # Referència trivial: l'AB no canvia.
+        "sense_canvi": metriques_parceles(parceles, "ab_1990")["parceles"],
         "calibratge_pertorbacio_mida": calibratge_mida(validat),
         "nomes_fons": metriques_parceles(parceles, "ab_2001_predita_fons"),
         "sense_pertorbacions": metriques_parceles(estables, "ab_2001_predita_fons")
@@ -453,10 +552,16 @@ def validar_parceles(dades: pd.DataFrame) -> pd.DataFrame:
     d["g_2001_pred"] = d["g_2001_fons"] * (1.0 - d["p_pert_periode"])
     d["g_2001_unif"] = d["g_2001_fons"] * (1.0 - d["p_pert_uniforme"])
     d["g_pert"] = np.where(d["pertorbat"], d["g_1990"], 0.0)
+    if "dbh_anual" in d:
+        # Model aplicat any a any (pas_anual), com fa el simulador.
+        d["g_2001_anual"] = (np.pi * (d["dbh_anual"] / 200.0) ** 2 * d["f"] * d["s_fons_anual"] * d["s_pert_anual"])
+    else:
+        d["g_2001_anual"] = np.nan
     parceles = d.groupby(["periode", "parcela", "especie"]).agg(
         ab_1990=("g_1990", "sum"),
         ab_2001_observada=("g_2001_obs", "sum"),
         ab_2001_predita=("g_2001_pred", "sum"),
+        ab_2001_predita_anual=("g_2001_anual", "sum"),
         ab_2001_predita_uniforme=("g_2001_unif", "sum"),
         ab_2001_predita_fons=("g_2001_fons", "sum"),
         perdua_pertorbacions=("g_pert", "sum"),
@@ -468,27 +573,56 @@ def validar_parceles(dades: pd.DataFrame) -> pd.DataFrame:
     return parceles[parceles["ab_1990"] >= 0.7 * parceles["ab_parcela"]].round(4)
 
 
-def comparar_amb_informe(especie: str, validat: pd.DataFrame) -> list[dict]:
-    """Creixement en volum observat vs predit pel model i per les equacions IAVC de l'informe, per densitat."""
-    v = validat[~validat["mort"]].copy()
+def volums_informe(especie: str, validat: pd.DataFrame, alcada_mesurada: bool = False) -> pd.DataFrame:
+    """Creixement en volum (dm³/ha/any, amb el factor d'expansió) de cada supervivent: observat, predit pel model,
+    pel model només de mida (sense competència) i per l'equació IAVC de l'informe.
+
+    El «volum observat» és el diàmetre mesurat a cada inventari passat per l'equació de volum de l'informe, amb
+    l'alçada de la corba mesòfila de l'INF1-AND. Amb alcada_mesurada, la corba s'escala a cada arbre amb l'alçada
+    que se li va mesurar a l'inici de l'interval (factor constant en el temps): les alçades de Lleida són més
+    baixes que les de la corba a les masses obertes, i la comparació en depèn. Hi entren els mateixos arbres que
+    a l'ajust del creixement (vius)."""
+    v = vius(validat).copy()
     a, b = VOLUM_INFORME[especie]
     ia, ib, ic = IAVC_INFORME[especie]
     sp = pd.Series(CODIS[especie], index=v.index)
+    factor = np.ones(len(v))
+    if alcada_mesurada:
+        mesurada = v["ht"].to_numpy(dtype=float)
+        factor = np.where(np.isfinite(mesurada) & (mesurada > 1.3), mesurada / alcada(sp, v["dbh"], "m"), 1.0)
 
     def volum(dbh: pd.Series) -> np.ndarray:
-        return a + b * (dbh.to_numpy() * 10.0) ** 2 * alcada(sp, dbh, "m")
+        return a + b * (dbh.to_numpy() * 10.0) ** 2 * alcada(sp, dbh, "m") * factor
 
     v0 = volum(v["dbh"])
     v["observat"] = (volum(v["dbh_ifn3"]) - v0) / v["anys"] * v["f"]
     v["model"] = (volum(v["dbh"] + v["id_predit"] * v["anys"]) - v0) / v["anys"] * v["f"]
+    v["mida"] = (volum(v["dbh"] + v["id_predit_mida"] * v["anys"]) - v0) / v["anys"] * v["f"]
     v["informe"] = (ia + ib * v0 + ic * v0**2) * v["f"]
+    v["constant"] = ia * v["f"]
+    v["factor_alcada"] = factor
     v["classe"] = pd.cut(v["ab"], CLASSES_AB)
+    return v
+
+
+def comparar_amb_informe(especie: str, validat: pd.DataFrame, alcada_mesurada: bool = False,
+                         per_classes: bool = True) -> list[dict] | dict:
+    """Raó predit/observat del creixement en volum (volums_informe) per classes de densitat, o en conjunt."""
+    v = volums_informe(especie, validat, alcada_mesurada)
+    if not per_classes:
+        return {"arbres": int(len(v)), "model_sobre_observat": float(v["model"].sum() / v["observat"].sum()),
+                "mida_sobre_observat": float(v["mida"].sum() / v["observat"].sum()),
+                "informe_sobre_observat": float(v["informe"].sum() / v["observat"].sum())}
     taula = v.groupby("classe", observed=True).agg(
-        arbres=("observat", "size"), observat=("observat", "sum"), model=("model", "sum"), informe=("informe", "sum")
+        arbres=("observat", "size"), parceles=("parcela", "nunique"), observat=("observat", "sum"),
+        model=("model", "sum"), mida=("mida", "sum"), informe=("informe", "sum"), constant=("constant", "sum"),
+        factor_alcada=("factor_alcada", "median"),
     )
     return [
-        {"ab_min": float(c.left), "ab_max": float(c.right), "arbres": int(f.arbres),
-         "model_sobre_observat": float(f.model / f.observat), "informe_sobre_observat": float(f.informe / f.observat)}
+        {"ab_min": float(c.left), "ab_max": float(c.right), "arbres": int(f.arbres), "parceles": int(f.parceles),
+         "model_sobre_observat": float(f.model / f.observat), "mida_sobre_observat": float(f.mida / f.observat),
+         "informe_sobre_observat": float(f.informe / f.observat),
+         "part_constant_informe": float(f.constant / f.informe), "factor_alcada_media": float(f.factor_alcada)}
         for c, f in taula.iterrows()
     ]
 
@@ -545,12 +679,24 @@ def main() -> None:
     validacions_arbres, validacions_parceles = [], []
     for especie, dades in lleida.groupby("especie"):
         model_c, fixos, correccio = ajustar_creixement(vius(dades))
+        _, fixos_mida, correccio_mida = ajustar_creixement(vius(dades), FORMULA_CREIXEMENT_MIDA)
         model_m = ajustar_mortalitat(dades)
+        model_m_agrupat = ajustar_mortalitat(dades, agrupat=True)
         adoptat = especie in ESPECIES_RISC_MIDA
-        validat = validar_especie(dades, FORMULA_PERTORBACIO_MIDA if adoptat else None)
+        formula_mida = FORMULA_PERTORBACIO_MIDA if adoptat else None
+        validat = validar_especie(dades, formula_mida)
         parceles = validar_parceles(validat)
         metr = metriques_validacio(validat, parceles)
         metr["comparacio_informe"] = comparar_amb_informe(especie, validat)
+        metr["comparacio_informe_alcada_mesurada"] = comparar_amb_informe(especie, validat, alcada_mesurada=True)
+        metr["comparacio_informe_global"] = {
+            "corba": comparar_amb_informe(especie, validat, per_classes=False),
+            "alcada_mesurada": comparar_amb_informe(especie, validat, alcada_mesurada=True, per_classes=False)}
+        # Transferència entre zones: biaix per comarca amb la validació per parcel·les i deixant fora la comarca.
+        validat_comarca = validar_especie(dades, formula_mida, plecs=plecs_per_comarca(dades), anual=False)
+        metr["per_comarca"] = {
+            "plecs_per_parcela": biaix_per_comarca(validat, parceles),
+            "comarca_fora": biaix_per_comarca(validat_comarca, validar_parceles(validat_comarca))}
         metr["per_periode"] = {
             periode: metriques_validacio(validat[validat["periode"] == periode], parceles[parceles["periode"] == periode])
             | {"comparacio_informe": comparar_amb_informe(especie, validat[validat["periode"] == periode])}
@@ -560,6 +706,9 @@ def main() -> None:
         sortida["especies"][especie] = {
             "creixement": plegar_periode(fixos),
             "correccio_biaix": correccio,
+            # Model només de mida (sense competència): només com a referència de la comparació amb l'informe.
+            "creixement_mida": {"formula": FORMULA_CREIXEMENT_MIDA, "coeficients": plegar_periode(fixos_mida),
+                                "correccio_biaix": correccio_mida},
             "mortalitat": plegar_periode({k: float(v) for k, v in model_m.params.items()}),
             **sdi_maxim(especie, lleida, andorra),
             "pertorbacions": resum_pertorbacions(dades) | {"mida": {
@@ -582,12 +731,18 @@ def main() -> None:
                    **variancies_creixement(model_c), "prova_lr_parcela_periode": prova_efecte_niat(vius(dades))},
                 "mortalitat": resum_ajust(model_m.params, model_m.bse, model_m.pvalues)
                 | {"convergit": bool(model_m.converged)},
+                # Mateixos coeficients amb errors estàndard robustos agrupats per parcel·la.
+                "mortalitat_agrupat": resum_ajust(model_m_agrupat.params, model_m_agrupat.bse,
+                                                  model_m_agrupat.pvalues),
             },
             "calibratge": {
                 **mostra(dades),
                 "altitud_min": float(dades["altitud"].min()),
                 "altitud_max": float(dades["altitud"].max()),
                 "ab_max": float(dades["ab"].max()),
+                # Màxim i percentil 99 entre els arbres que entren a l'ajust del creixement.
+                "ab_max_creixement": float(vius(dades)["ab"].max()),
+                "ab_p99_creixement": float(vius(dades)["ab"].quantile(0.99)),
                 "parceles_dos_periodes": int(dades.groupby("parcela")["periode"].nunique().eq(2).sum()),
                 "comarques": comarques,
                 "per_periode": {p: mostra(d) | {"morts_causa": morts_per_causa(d)}

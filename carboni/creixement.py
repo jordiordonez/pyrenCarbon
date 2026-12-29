@@ -67,7 +67,8 @@ MIN_PARCELES_SEVERITAT = 3
 # Cas pessimista de la banda d'incertesa: percentil de la pèrdua acumulada per pertorbacions en l'horitzó,
 # estimat amb una simulació Monte Carlo (nombre de rodals simulats i llavor fixa, perquè sigui reproduïble).
 QUANTIL_PESSIMISTA = 0.9
-SIMULACIONS_MC = 20_000
+# Amb 20.000 rodals el percentil 90 del pi roig encara depenia de la llavor (variava més d'un punt); amb un milió és estable.
+SIMULACIONS_MC = 1_000_000
 LLAVOR_MC = 20261016
 
 

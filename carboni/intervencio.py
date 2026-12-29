@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from carboni.equacions import ESPECIES
-from carboni.inventari import Rodal
+from carboni.inventari import Rodal, factor_alcada_local
 
 TIPUS = {
     "baix": "Per baix (es tallen primer els peus més prims)",
@@ -54,4 +54,6 @@ def aclarir(rodal: Rodal, tipus: str, fraccio_ab: float) -> tuple[Rodal, pd.Data
     restants = restants[restants["f"] > 1e-9].reset_index(drop=True)
     extrets = arbres.assign(f=extret)
     extrets = extrets[extrets["f"] > 1e-9].reset_index(drop=True)
-    return replace(rodal, arbres=restants), extrets
+    # El factor d'alçada és una propietat del lloc: es fixa amb el rodal abans d'aclarir, perquè no canviï segons
+    # quins arbres mesurats queden dempeus.
+    return replace(rodal, arbres=restants, factor_alcada=factor_alcada_local(rodal)), extrets

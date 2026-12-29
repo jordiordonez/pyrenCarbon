@@ -123,6 +123,8 @@ def altitud_ifn2(dir_ifn: Path) -> pd.Series:
 
 def arbres_ifn2(dir_ifn: Path) -> pd.DataFrame:
     a = llegir_dbf(dir_ifn / "ifn2_25" / "PIESMA25.DBF")
+    # Calidad 6 = peu mort dempeus: no és a l'estat inicial ni compta per a la competència (com a l'IFN3).
+    a = a[a["CALIDAD"].astype(str).str.strip() != "6"].copy()
     a["especie"] = a["ESPECIE"].str.strip()
     d1 = pd.to_numeric(a["DIAMETRO1"].str.strip(), errors="coerce")
     d2 = pd.to_numeric(a["DIAMETRO2"].str.strip(), errors="coerce")
@@ -163,6 +165,7 @@ def periode_ifn23(dir_ifn: Path) -> tuple[pd.DataFrame, dict]:
     remesurats = remesurats[["parcela", "ordre", "mort", "dbh_ifn3", "especie_ifn3", "agent"]]
 
     dades = ifn2[ifn2["especie"].isin(ESPECIES)].merge(remesurats, on=["parcela", "ordre"], how="inner")
+    parceles_pins = set(dades["parcela"])
     dades = dades[~dades["parcela"].isin(parceles_tallades)]
     dades = dades[dades["mort"] | (dades["especie_ifn3"] == dades["especie"])]
     dades = dades.merge(parceles2[["parcela", "any_ifn2", "altitud", "utm_x", "utm_y"]], on="parcela")
@@ -170,6 +173,7 @@ def periode_ifn23(dir_ifn: Path) -> tuple[pd.DataFrame, dict]:
     recompte = {
         "parceles_remesurades": set(ifn3["parcela"]),
         "parceles_tallades": parceles_tallades,
+        "parceles_pins": parceles_pins,
         "arbres_tallats": ifn3.loc[ifn3["OrdenIf3"] == "000", "parcela"],
         "arbres_morts": ifn3.loc[ifn3["OrdenIf3"] == "888", "parcela"],
         "arbres_no_trobats": ifn3.loc[ifn3["OrdenIf3"] == "999", "parcela"],
@@ -183,6 +187,9 @@ def arbres_ifn3(dir_ifn: Path) -> pd.DataFrame:
     """Peus vius de l'IFN3 (totes les espècies, per a la competència) a les parcel·les de classe A."""
     a = llegir_mdb(base_ifn3(dir_ifn), "PCMayores")
     a = a[(a["Cla"] == "A") & ordre_valid(a["OrdenIf3"])].copy()
+    # Subclasse 3C: emplaçament antic d'una parcel·la que l'IFN3 torna a aixecar en un altre punt (3E), amb el
+    # mateix estadillo. L'IFN4 remesura la 3E; la 3C no s'ha de sumar a la mateixa parcel·la.
+    a = a[a["Subclase"] != "3C"]
     a = a[a["Calidad"].fillna("") != "6"]  # Calidad 6 = peu mort dempeus
     a["parcela"] = a["Estadillo"].astype(int)
     a["ordre"] = a["OrdenIf3"].astype(int)
@@ -199,7 +206,7 @@ def periode_ifn34(dir_ifn: Path) -> tuple[pd.DataFrame, dict]:
     ifn3 = competencia(arbres_ifn3(dir_ifn))
     mdb = base_ifn3(dir_ifn)
     p3 = llegir_mdb(mdb, "PCParcelas")
-    p3 = p3[p3["Cla"] == "A"]
+    p3 = p3[(p3["Cla"] == "A") & (p3["Subclase"] != "3C")]
     p3 = pd.DataFrame({"parcela": p3["Estadillo"].astype(int), "any_ifn2": p3["Ano"].astype(int)})
     p3 = p3.drop_duplicates("parcela")
     m3 = llegir_mdb(mdb, "PCDatosMap")
@@ -230,6 +237,7 @@ def periode_ifn34(dir_ifn: Path) -> tuple[pd.DataFrame, dict]:
     r = r[["parcela", "ordre", "mort", "dbh_ifn3", "especie_ifn3", "agent"]]
 
     dades = ifn3[ifn3["especie"].isin(ESPECIES)].merge(r, on=["parcela", "ordre"], how="inner")
+    parceles_pins = set(dades["parcela"])
     dades = dades[~dades["parcela"].isin(tallades)]
     dades = dades[dades["mort"] | (dades["especie_ifn3"] == dades["especie"])]
     dades = dades.merge(p3[["parcela", "any_ifn2", "altitud", "utm_x", "utm_y"]], on="parcela")
@@ -239,6 +247,7 @@ def periode_ifn34(dir_ifn: Path) -> tuple[pd.DataFrame, dict]:
     recompte = {
         "parceles_remesurades": set(p4["parcela"]) & set(p3["parcela"]),
         "parceles_tallades": tallades,
+        "parceles_pins": parceles_pins,
         "arbres_tallats": codis.loc[codis["OrdenIf4"] == "000", "parcela"],
         "arbres_morts": codis.loc[(codis["OrdenIf4"] == "888") | (codis["Calidad"].fillna("") == "6"), "parcela"],
         "arbres_no_trobats": codis.loc[codis["OrdenIf4"] == "999", "parcela"],
@@ -272,9 +281,14 @@ def construir(dir_ifn: str | Path) -> tuple[pd.DataFrame, dict]:
         dades["causa"] = causa_mort(dades["agent"], dades["mort"])
         trossos.append(dades)
         remesurades = recompte["parceles_remesurades"] & dins
+        pins = recompte["parceles_pins"] & dins
         recomptes[periode] = {
             "parceles_remesurades": len(remesurades),
             "parceles_tallades": len(recompte["parceles_tallades"] & remesurades),
+            # Cadena de les parcel·les amb pins remesurats: totes, sense tallades, i les que queden al conjunt final.
+            "parceles_pins": len(pins),
+            "parceles_pins_sense_tallades": len(pins - recompte["parceles_tallades"]),
+            "parceles_pins_finals": int(dades["parcela"].nunique()),
             "arbres_tallats": int(recompte["arbres_tallats"].isin(dins).sum()),
             "arbres_morts": int(recompte["arbres_morts"].isin(dins).sum()),
             "arbres_no_trobats": int(recompte["arbres_no_trobats"].isin(dins).sum()),

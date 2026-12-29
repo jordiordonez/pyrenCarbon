@@ -4,3 +4,6 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 *.db
+article/generat/
+article/figures/
+article/franca/pins_negres.csv
