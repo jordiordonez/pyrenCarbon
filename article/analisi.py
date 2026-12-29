@@ -611,6 +611,9 @@ for especie, codi in SP.items():
     com = v["per_comarca"]["comarca_fora"]
     xifra(f"comarcaMin{codi}", 100 * min(c_["biaix_creixement"] for c_ in com.values()), "{:.0f}")
     xifra(f"comarcaMax{codi}", 100 * max(c_["biaix_creixement"] for c_ in com.values()), "{:+.0f}")
+    xifra(f"comarcaIncMin{codi}", 100 * min(c_["biaix_increment_ab"] for c_ in com.values()), "{:.0f}")
+    xifra(f"comarcaIncMax{codi}", 100 * max(c_["biaix_increment_ab"] for c_ in com.values()), "{:+.0f}")
+    xifra(f"comarcaPinedesMin{codi}", min(c_["pinedes"] for c_ in com.values()), "{:.0f}")
     for nom_, c_ in com.items():
         dins = v["per_comarca"]["plecs_per_parcela"][nom_]
         linies_com.append(
